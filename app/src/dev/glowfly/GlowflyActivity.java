@@ -131,7 +131,7 @@ public class GlowflyActivity extends Activity implements SurfaceHolder.Callback 
     private void logFrame() {
         if (++frames % 300 != 0) return;
         long t = System.currentTimeMillis();
-        Log.i(TAG, "fps=" + (300000 / Math.max(1, t - t0)) + " game ms/frame=" + work / 300 / 1e6
+        Log.i(TAG, "fps=" + (300000 / Math.max(1, t - t0)) + " tick ms/frame (incl. display wait)=" + work / 300 / 1e6
                 + " canvas ms/frame=" + draw / 300 / 1e6);
         t0 = t;
         work = draw = 0;

@@ -636,7 +636,8 @@ void game_render(uint32_t *fb)
 {
     prof_t = now_ns();
     prof_frames++;
-    memcpy(fb, sky, sizeof sky);
+    // The ground strip is opaque from its 4th row down, so the sky stops there.
+    memcpy(fb, sky, (GROUND_Y + 4) * SCR_W * sizeof *fb);
     for (int i = 0; i < N_TWINKLE; i++) {
         float v = sinf(G.tick * twinkle[i].rate + twinkle[i].phase);
         if (v > 0) { int b = (int)(150 * v); gfx_add(fb, twinkle[i].x, twinkle[i].y, b, b, b); }

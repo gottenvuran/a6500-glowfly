@@ -52,6 +52,8 @@ final class SonyAudio implements Runnable {
     }
 
     public void run() {
+        // Audio must not starve behind the game thread: the firmware plays from a 35-AU ring (~1 s).
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
         Object am = null, track = null, dsp = null, db = null;
         Class<?> c = null, dbc = null, dspc = null, amc = null;
         try {

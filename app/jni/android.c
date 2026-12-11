@@ -1,4 +1,5 @@
-// JNI glue for the camera: one game step per displayed frame, conversion into the RGB565 bitmap, audio pull.
+// JNI glue for the camera: one game step per displayed frame, written straight into the screen surface,
+// plus the audio pull.
 #include <jni.h>
 #include <android/bitmap.h>
 #include <android/log.h>
@@ -12,7 +13,13 @@
 #define TAG "Glowfly"
 
 static uint32_t fb[SCR_W * SCR_H];
-static int64_t last_ns;
+
+static int64_t now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
 
 JNIEXPORT void JNICALL
 Java_dev_glowfly_GlowflyActivity_nativeInit(JNIEnv *env, jclass cls, jstring jdir)
@@ -30,14 +37,15 @@ Java_dev_glowfly_GlowflyActivity_nativeFlap(JNIEnv *env, jclass cls)
     game_flap();
 }
 
-static inline uint16_t to565(uint32_t p)
+static inline uint32_t to565(uint32_t p)
 {
-    return (uint16_t)(((p >> 8) & 0xF800) | ((p >> 5) & 0x07E0) | ((p >> 3) & 0x001F));
+    return ((p >> 8) & 0xF800) | ((p >> 5) & 0x07E0) | ((p >> 3) & 0x001F);
 }
 
 static inline int clampx(int x) { return x < 0 ? 0 : x >= SCR_W ? SCR_W - 1 : x; }
+static inline int clampy(int y) { return y < 0 ? 0 : y >= SCR_H ? SCR_H - 1 : y; }
 
-// The screen surface, written directly (Canvas scaling costs ~29 ms a frame on the camera).
+// The screen surface, written directly: Canvas scaling costs ~29 ms a frame on the camera.
 // The mutex makes surfaceDestroyed wait until a frame being drawn is finished.
 static pthread_mutex_t win_lock = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow *win;
@@ -52,92 +60,100 @@ Java_dev_glowfly_GlowflyActivity_nativeSetSurface(JNIEnv *env, jclass cls, jobje
     __android_log_print(ANDROID_LOG_INFO, TAG, "native window %p", (void *)win);
 }
 
-// fb -> the window, each pixel doubled both ways (one 32-bit store per pixel pair, then a row copy).
-// Returns 1 if the frame was shown, 0 if the caller must use the bitmap path.
-static int present_window(int sx, int sy)
+static int window_usable(const ANativeWindow_Buffer *b)
 {
     static int warned;
-    int shown = 0;
-    pthread_mutex_lock(&win_lock);
-    ANativeWindow_Buffer b;
-    if (win && ANativeWindow_lock(win, &b, NULL) == 0) {
-        int ox = (b.width - 2 * SCR_W) / 2, oy = (b.height - 2 * SCR_H) / 2;
-        if (b.format == WINDOW_FORMAT_RGB_565 && ox >= 0 && oy >= 0 && !(ox & 1) && !(b.stride & 1)) {
-            uint16_t *base = (uint16_t *)b.bits + oy * b.stride + ox;
-            for (int y = 0; y < SCR_H; y++) {
-                int yy = y + sy;
-                yy = yy < 0 ? 0 : yy >= SCR_H ? SCR_H - 1 : yy;
-                const uint32_t *src = fb + yy * SCR_W;
-                uint16_t *r0 = base + 2 * y * b.stride;
-                uint32_t *o = (uint32_t *)r0;
-                if (sx == 0) {
-                    for (int x = 0; x < SCR_W; x++) { uint32_t p = to565(src[x]); o[x] = p | p << 16; }
-                } else {
-                    for (int x = 0; x < SCR_W; x++) { uint32_t p = to565(src[clampx(x + sx)]); o[x] = p | p << 16; }
-                }
-                memcpy(r0 + b.stride, r0, 2 * SCR_W * 2);
-            }
-            shown = 1;
-        } else if (!warned) {
-            warned = 1;
-            __android_log_print(ANDROID_LOG_WARN, TAG, "window %dx%d stride=%d format=%d: using bitmap path",
-                                b.width, b.height, b.stride, b.format);
-        }
-        ANativeWindow_unlockAndPost(win);
+    int ox = (b->width - 2 * SCR_W) / 2, oy = (b->height - 2 * SCR_H) / 2;
+    if (b->format == WINDOW_FORMAT_RGB_565 && ox >= 0 && oy >= 0 && !(ox & 1) && !(b->stride & 1)) return 1;
+    if (!warned) {
+        warned = 1;
+        __android_log_print(ANDROID_LOG_WARN, TAG, "window %dx%d stride=%d format=%d: using bitmap path",
+                            b->width, b->height, b->stride, b->format);
     }
-    pthread_mutex_unlock(&win_lock);
-    return shown;
+    return 0;
 }
 
-// Logic is locked to the display (about 30 Hz): one step per frame keeps motion perfectly even;
-// after a hiccup longer than ~1.6 frames a second step catches up.
-JNIEXPORT jint JNICALL
-Java_dev_glowfly_GlowflyActivity_nativeTick(JNIEnv *env, jclass cls, jobject bitmap, jlong now)
+// fb -> the window buffer, each pixel doubled both ways. The window buffer is uncached memory: reading it
+// back is very slow (copying the first doubled row into the second that way cost ~18 ms a frame), so each
+// line is built in a cached buffer and only ever written to the window, twice.
+static void copy_2x(const ANativeWindow_Buffer *b, int sx, int sy)
 {
-    int steps = 1;
-    if (last_ns && now - last_ns > 55000000LL) steps = 2;
-    last_ns = now;
-    while (steps--) game_update();
-    game_render(fb);
-    static int frames;
-    static int64_t blit_ns;
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    static uint32_t line[SCR_W];
+    int ox = (b->width - 2 * SCR_W) / 2, oy = (b->height - 2 * SCR_H) / 2;
+    uint16_t *base = (uint16_t *)b->bits + oy * b->stride + ox;
+    for (int y = 0; y < SCR_H; y++) {
+        const uint32_t *src = fb + clampy(y + sy) * SCR_W;
+        if (sx == 0) {
+            for (int x = 0; x < SCR_W; x++) { uint32_t p = to565(src[x]); line[x] = p | p << 16; }
+        } else {
+            for (int x = 0; x < SCR_W; x++) { uint32_t p = to565(src[clampx(x + sx)]); line[x] = p | p << 16; }
+        }
+        uint16_t *r0 = base + 2 * y * b->stride;
+        memcpy(r0, line, sizeof line);
+        memcpy(r0 + b->stride, line, sizeof line);
+    }
+}
 
-    int sx, sy;
-    game_shake(&sx, &sy);
-    int shown = present_window(sx, sy);
-    if (!shown) {
-    // Fallback: the 320x240 RGB565 bitmap, which Java scales 2x onto the screen.
+// fb -> the 320x240 RGB565 bitmap that Java scales onto the screen (fallback path).
+static int copy_bitmap(JNIEnv *env, jobject bitmap, int sx, int sy)
+{
     AndroidBitmapInfo info;
     void *px;
     if (AndroidBitmap_getInfo(env, bitmap, &info) != 0 || info.format != ANDROID_BITMAP_FORMAT_RGB_565 ||
         info.width < SCR_W || info.height < SCR_H) return 0;
     if (AndroidBitmap_lockPixels(env, bitmap, &px) != 0) return 0;
     for (int y = 0; y < SCR_H; y++) {
-        int yy = y + sy;
-        yy = yy < 0 ? 0 : yy >= SCR_H ? SCR_H - 1 : yy;
-        const uint32_t *src = fb + yy * SCR_W;
+        const uint32_t *src = fb + clampy(y + sy) * SCR_W;
         uint32_t *o = (uint32_t *)((char *)px + y * info.stride);   // two pixels per store
-        if (sx == 0) {
-            for (int x = 0; x < SCR_W; x += 2) o[x >> 1] = to565(src[x]) | (uint32_t)to565(src[x + 1]) << 16;
-        } else {
-            for (int x = 0; x < SCR_W; x += 2) {
-                int a = clampx(x + sx), b2 = clampx(x + 1 + sx);
-                o[x >> 1] = to565(src[a]) | (uint32_t)to565(src[b2]) << 16;
-            }
-        }
+        for (int x = 0; x < SCR_W; x += 2)
+            o[x >> 1] = to565(src[clampx(x + sx)]) | to565(src[clampx(x + 1 + sx)]) << 16;
     }
     AndroidBitmap_unlockPixels(env, bitmap);
+    return 1;
+}
+
+// One displayed frame. The window buffer is taken FIRST: ANativeWindow_lock blocks until the display can
+// take a new frame (most of the 33 ms). Reading input, stepping and drawing only after that means a press
+// shows up in the very next frame instead of waiting out a whole extra display wait.
+// Logic is locked to the display (~30 Hz): one step per frame; after a stall over ~1.6 frames, two.
+// Returns 1 if the frame went to the screen, 0 if Java must draw `bitmap`.
+JNIEXPORT jint JNICALL
+Java_dev_glowfly_GlowflyActivity_nativeTick(JNIEnv *env, jclass cls, jobject bitmap, jlong unused)
+{
+    static int64_t last_ns, wait_ns, copy_ns, work_ns;
+    static int frames;
+
+    pthread_mutex_lock(&win_lock);
+    ANativeWindow_Buffer b;
+    int64_t t0 = now_ns();
+    int locked = win && ANativeWindow_lock(win, &b, NULL) == 0;
+    int64_t t1 = now_ns();
+
+    int steps = (last_ns && t1 - last_ns > 55000000LL) ? 2 : 1;
+    last_ns = t1;
+    while (steps--) game_update();
+    game_render(fb);
+    int sx, sy;
+    game_shake(&sx, &sy);
+    int64_t t2 = now_ns();
+
+    int shown = 0;
+    if (locked) {
+        if (window_usable(&b)) { copy_2x(&b, sx, sy); shown = 1; }
+        ANativeWindow_unlockAndPost(win);
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    blit_ns += (t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec);
+    pthread_mutex_unlock(&win_lock);
+    if (!shown) copy_bitmap(env, bitmap, sx, sy);
+    int64_t t3 = now_ns();
+
+    wait_ns += t1 - t0; work_ns += t2 - t1; copy_ns += t3 - t2;
     if (++frames % 300 == 0) {
         char buf[256];
         game_profile(buf, sizeof buf);
-        __android_log_print(ANDROID_LOG_INFO, TAG, "ms/frame: %s%s=%.2f", buf, shown ? "present" : "blit",
-                            blit_ns / 300 / 1e6);
-        blit_ns = 0;
+        __android_log_print(ANDROID_LOG_INFO, TAG, "ms/frame: %s| work=%.2f %s=%.2f wait=%.2f", buf,
+                            work_ns / 300 / 1e6, shown ? "copy" : "bitmap", copy_ns / 300 / 1e6,
+                            wait_ns / 300 / 1e6);
+        wait_ns = copy_ns = work_ns = 0;
     }
     return shown;
 }
