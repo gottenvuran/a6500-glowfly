@@ -1,0 +1,8 @@
+/tools/android-sdk
+/tools/jdk
+build/
+*.apk
+*.idsig
+*.keystore
+/host/out/
+/host/glowfly-host
