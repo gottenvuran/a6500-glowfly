@@ -1,5 +1,6 @@
 // Glowfly game logic and rendering. Everything is drawn in software into a 320x240 0x00RRGGBB buffer.
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include "gfx.h"
@@ -50,11 +51,41 @@ static struct {
     obstacle_t obs[MAX_OBS];
     spark_t sparks[N_SPARKS];
     int flash, shake, light_boost, fall_sound_at;
-    volatile int flap_req;
-    int flap_seen;
-    char save_path[512];
+    int menu, menu_sel, menu_tick, hold, quit;   // hold: resumed mid-run, frozen until the next flap
+    int sfx_vol, amb_vol;                        // 0..10
+    char save_path[512], settings_path[512];
     uint32_t rng;
 } G;
+
+// ---- input: buttons and touches arrive on the UI thread, the game reads them once per step ----
+enum { EV_KEY, EV_TOUCH };
+#define N_EV 32                                  // power of two
+static struct { int type, a, b; } evq[N_EV];
+static int ev_head, ev_tail;
+static pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void push_event(int type, int a, int b)
+{
+    pthread_mutex_lock(&ev_lock);
+    int next = (ev_head + 1) & (N_EV - 1);
+    if (next != ev_tail) {                       // full: drop it
+        evq[ev_head].type = type; evq[ev_head].a = a; evq[ev_head].b = b;
+        ev_head = next;
+    }
+    pthread_mutex_unlock(&ev_lock);
+}
+
+static int pop_event(int *type, int *a, int *b)
+{
+    pthread_mutex_lock(&ev_lock);
+    int ok = ev_tail != ev_head;
+    if (ok) {
+        *type = evq[ev_tail].type; *a = evq[ev_tail].a; *b = evq[ev_tail].b;
+        ev_tail = (ev_tail + 1) & (N_EV - 1);
+    }
+    pthread_mutex_unlock(&ev_lock);
+    return ok;
+}
 
 // ---- random numbers ----
 static uint32_t xs(uint32_t *s)
@@ -416,6 +447,12 @@ static void game_over(void)
     }
 }
 
+static void save_settings(void)
+{
+    FILE *f = fopen(G.settings_path, "w");
+    if (f) { fprintf(f, "%d %d\n", G.sfx_vol, G.amb_vol); fclose(f); }
+}
+
 void game_init(const char *save_dir)
 {
     memset(&G, 0, sizeof G);
@@ -423,6 +460,16 @@ void game_init(const char *save_dir)
     snprintf(G.save_path, sizeof G.save_path, "%s/best.txt", save_dir);
     FILE *f = fopen(G.save_path, "r");
     if (f) { if (fscanf(f, "%d", &G.best) != 1) G.best = 0; fclose(f); }
+    snprintf(G.settings_path, sizeof G.settings_path, "%s/settings.txt", save_dir);
+    G.sfx_vol = G.amb_vol = 10;
+    f = fopen(G.settings_path, "r");
+    if (f) {
+        if (fscanf(f, "%d %d", &G.sfx_vol, &G.amb_vol) != 2) G.sfx_vol = G.amb_vol = 10;
+        fclose(f);
+    }
+    G.sfx_vol = clampi(G.sfx_vol, 0, 10);
+    G.amb_vol = clampi(G.amb_vol, 0, 10);
+    snd_set_volume(G.sfx_vol, G.amb_vol);
     make_sky();
     make_strips();
     make_runs(far_l, FAR_H, far_runs, &far_colour);
@@ -438,12 +485,107 @@ void game_init(const char *save_dir)
     to_ready(1);
 }
 
-void game_flap(void) { G.flap_req++; }
+void game_flap(void) { push_event(EV_KEY, KEY_OK, 0); }
+void game_key(int key) { push_event(EV_KEY, key, 0); }
+void game_touch(int x, int y) { push_event(EV_TOUCH, x, y); }
+int game_quit_requested(void) { return G.quit; }
+
+// ---- the menu: sound volumes, resume, quit ----
+enum { M_SFX, M_AMB, M_RESUME, M_QUIT, M_N };
+#define MENU_X 60
+#define MENU_W 200
+#define MENU_Y 40
+#define MENU_H 160
+static const int M_ROW_Y[M_N] = { 88, 112, 144, 166 };   // row centres
+#define BAR_X 166                                        // ten 6-px segments, 7 px apart
+#define MINUS_X 146
+#define PLUS_X 240
+#define SPEAKER_X 8                                      // menu button on the title / game over screens
+#define SPEAKER_Y 8
+
+static void open_menu(void)
+{
+    G.menu = 1;
+    G.menu_sel = M_SFX;
+    G.menu_tick = 0;
+}
+
+static void close_menu(void)
+{
+    G.menu = 0;
+    G.menu_tick = 0;                             // the "press to continue" blink starts visible
+    if (G.state == ST_PLAYING) G.hold = 1;      // give the player a moment: wait for a flap
+}
+
+static void set_volume(int row, int v)
+{
+    v = clampi(v, 0, 10);
+    int *p = row == M_SFX ? &G.sfx_vol : &G.amb_vol;
+    if (*p == v) return;
+    *p = v;
+    snd_set_volume(G.sfx_vol, G.amb_vol);
+    if (row == M_SFX) snd_play(SND_SCORE);       // a sample at the new level
+    save_settings();
+}
+
+static void menu_choose(void)
+{
+    if (G.menu_sel == M_RESUME) close_menu();
+    else if (G.menu_sel == M_QUIT) G.quit = 1;
+}
+
+static void menu_touch(int x, int y)
+{
+    for (int r = 0; r < M_N; r++) {
+        if (y < M_ROW_Y[r] - 11 || y > M_ROW_Y[r] + 11) continue;
+        G.menu_sel = r;
+        if (r == M_RESUME || r == M_QUIT) { if (x >= MENU_X && x < MENU_X + MENU_W) menu_choose(); return; }
+        int *v = r == M_SFX ? &G.sfx_vol : &G.amb_vol;
+        if (x >= MINUS_X - 14 && x < BAR_X - 2) set_volume(r, *v - 1);
+        else if (x >= BAR_X + 70 && x < PLUS_X + 22) set_volume(r, *v + 1);
+        else if (x >= BAR_X - 2 && x < BAR_X + 70) set_volume(r, (x - BAR_X) / 7 + 1);   // tap on the bar
+        return;
+    }
+}
+
+// One input event. Returns 1 if it is a flap for the game.
+static int handle_event(int type, int a, int b)
+{
+    if (G.menu) {
+        if (type == EV_TOUCH) { menu_touch(a, b); return 0; }
+        switch (a) {
+        case KEY_UP: case KEY_NAV_UP: G.menu_sel = (G.menu_sel + M_N - 1) % M_N; break;
+        case KEY_DOWN: G.menu_sel = (G.menu_sel + 1) % M_N; break;
+        case KEY_LEFT: case KEY_RIGHT:
+            if (G.menu_sel == M_SFX || G.menu_sel == M_AMB)
+                set_volume(G.menu_sel, (G.menu_sel == M_SFX ? G.sfx_vol : G.amb_vol) + (a == KEY_RIGHT ? 1 : -1));
+            break;
+        case KEY_OK: menu_choose(); break;
+        case KEY_MENU: close_menu(); break;
+        }
+        return 0;
+    }
+    if (type == EV_TOUCH) {
+        if ((G.state == ST_READY || G.state == ST_OVER) && a < SPEAKER_X + 48 && b < SPEAKER_Y + 36) {
+            open_menu();
+            return 0;
+        }
+        return 1;
+    }
+    if (a == KEY_MENU) { open_menu(); return 0; }
+    return a == KEY_OK || a == KEY_UP;
+}
 
 void game_update(void)
 {
-    int flap = G.flap_req != G.flap_seen;
-    G.flap_seen = G.flap_req;
+    int flap = 0, type, a, b;
+    while (pop_event(&type, &a, &b)) flap |= handle_event(type, a, b);
+    G.menu_tick++;
+    if (G.menu) return;                          // paused
+    if (G.hold) {
+        if (!flap) return;
+        G.hold = 0;
+    }
     G.tick++;
     G.state_tick++;
     if (G.light_boost > 0) G.light_boost -= 3;
@@ -606,6 +748,65 @@ static void draw_firefly(uint32_t *fb, int glow256)
         }
 }
 
+// ---- menu drawing ----
+// Speaker icon, 18x12 cells drawn 2x; the right part is either sound waves or a cross (both volumes 0).
+static void draw_speaker(uint32_t *fb, int x, int y, int muted)
+{
+    static const char *const BODY[12] = {
+        "....#", "...##", "..###", "#####", "#####", "#####",
+        "#####", "#####", "#####", "..###", "...##", "....#" };
+    static const char *const WAVES[12] = {
+        "", "........#", "....#....#", ".....#....#", "..#...#...#", "..#...#...#",
+        "..#...#...#", "..#...#...#", ".....#....#", "....#....#", "........#", "" };
+    static const char *const CROSS[12] = {
+        "", "", "...#.....#", "....#...#", ".....#.#", "......#",
+        ".....#.#", "....#...#", "...#.....#", "", "", "" };
+    const uint32_t c = RGB(200, 214, 240);
+    gfx_blend_rect(fb, x - 4, y - 4, 44, 32, RGB(8, 12, 28), 150);
+    for (int r = 0; r < 12; r++) {
+        const char *rows[2] = { BODY[r], muted ? CROSS[r] : WAVES[r] };
+        for (int k = 0; k < 2; k++)
+            for (int i = 0; rows[k][i]; i++)
+                if (rows[k][i] == '#') gfx_rect(fb, x + 2 * (i + 5 * k), y + 2 * r, 2, 2, c);
+    }
+}
+
+static void draw_menu(uint32_t *fb)
+{
+    const uint32_t ink = RGB(8, 12, 28), warm = RGB(255, 222, 130), cool = RGB(170, 186, 220);
+    const uint32_t edge = RGB(110, 130, 180);
+    gfx_blend_rect(fb, MENU_X, MENU_Y, MENU_W, MENU_H, RGB(6, 10, 24), 215);
+    gfx_blend_rect(fb, MENU_X, MENU_Y, MENU_W, 1, edge, 200);
+    gfx_blend_rect(fb, MENU_X, MENU_Y + MENU_H - 1, MENU_W, 1, edge, 200);
+    gfx_text_centered(fb, MENU_Y + 18, "PAUSED", 2, RGB(222, 255, 140), ink);
+
+    static const char *label[M_N] = { "EFFECTS", "CRICKETS", "RESUME", "QUIT" };
+    for (int r = 0; r < M_N; r++) {
+        int sel = r == G.menu_sel, cy = M_ROW_Y[r];
+        uint32_t col = sel ? warm : cool;
+        if (sel) {
+            gfx_blend_rect(fb, MENU_X + 6, cy - 9, MENU_W - 12, 19, RGB(60, 80, 40), 110);
+            int pulse = 150 + (int)(70 * sinf(G.menu_tick * 0.25f));
+            gfx_glow(fb, MENU_X + 14, cy, 7, 140, 230, 70, pulse);
+            gfx_rect(fb, MENU_X + 13, cy - 1, 3, 3, RGB(230, 255, 160));
+        }
+        if (r == M_RESUME || r == M_QUIT) {
+            gfx_text_centered(fb, cy, label[r], 2, col, ink);
+            continue;
+        }
+        gfx_text(fb, MENU_X + 24, cy - 3, label[r], 1, col, ink);
+        int v = r == M_SFX ? G.sfx_vol : G.amb_vol;
+        gfx_text(fb, MINUS_X, cy - 3, "-", 1, col, ink);
+        gfx_text(fb, PLUS_X, cy - 3, "+", 1, col, ink);
+        for (int i = 0; i < 10; i++) {
+            int x = BAR_X + i * 7, h = 4 + i / 2;                 // rising steps
+            uint32_t c = i < v ? (sel ? RGB(190, 250, 110) : RGB(130, 190, 90)) : RGB(40, 48, 70);
+            gfx_rect(fb, x, cy + 4 - h, 6, h, c);
+        }
+    }
+    gfx_text_centered(fb, MENU_Y + MENU_H - 12, "MENU: BACK", 1, RGB(120, 136, 170), ink);
+}
+
 // ---- frame profiler: per-section time, averaged and reported by game_profile() ----
 #include <time.h>
 enum { P_SKY, P_FAR, P_NEAR, P_OBS, P_GROUND, P_LIGHT, P_FLY, P_UI, P_N };
@@ -700,7 +901,7 @@ void game_render(uint32_t *fb)
         } else {
             gfx_text_centered(fb, 26, "0", 3, RGB(255, 255, 255), ink);
         }
-        if ((G.state_tick / 16) % 2 == 0)
+        if (!G.menu && (G.state_tick / 16) % 2 == 0)
             gfx_text_centered(fb, 160, "PRESS SHUTTER", 2, RGB(255, 236, 170), ink);
         if (G.best > 0) {
             snprintf(buf, sizeof buf, "BEST %d", G.best);
@@ -711,6 +912,8 @@ void game_render(uint32_t *fb)
     case ST_DYING:
         snprintf(buf, sizeof buf, "%d", G.score);
         gfx_text_centered(fb, 26, buf, 3, RGB(255, 255, 255), ink);
+        if (G.hold && !G.menu && (G.menu_tick / 16) % 2 == 0)
+            gfx_text_centered(fb, 160, "PRESS TO CONTINUE", 2, RGB(255, 236, 170), ink);
         break;
     case ST_OVER:
         gfx_blend_rect(fb, 70, 58, 180, 110, RGB(6, 10, 24), 200);
@@ -727,6 +930,8 @@ void game_render(uint32_t *fb)
             gfx_text_centered(fb, 190, "PRESS TO FLY AGAIN", 1, RGB(255, 236, 170), ink);
         break;
     }
+    if (G.menu) draw_menu(fb);
+    else if (G.state == ST_READY || G.state == ST_OVER) draw_speaker(fb, SPEAKER_X, SPEAKER_Y, G.sfx_vol == 0 && G.amb_vol == 0);
     PROF(P_UI);
 }
 

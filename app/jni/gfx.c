@@ -130,6 +130,7 @@ static const uint8_t GLYPH_BANG[7]  = {0x04,0x04,0x04,0x04,0x04,0x00,0x04};
 static const uint8_t GLYPH_COLON[7] = {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00};
 static const uint8_t GLYPH_DASH[7]  = {0x00,0x00,0x00,0x1F,0x00,0x00,0x00};
 static const uint8_t GLYPH_DOT[7]   = {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C};
+static const uint8_t GLYPH_PLUS[7]  = {0x00,0x04,0x04,0x1F,0x04,0x04,0x00};
 
 static const uint8_t *glyph(char ch)
 {
@@ -140,6 +141,7 @@ static const uint8_t *glyph(char ch)
     if (ch == ':') return GLYPH_COLON;
     if (ch == '-') return GLYPH_DASH;
     if (ch == '.') return GLYPH_DOT;
+    if (ch == '+') return GLYPH_PLUS;
     return 0;   // space and unknown
 }
 

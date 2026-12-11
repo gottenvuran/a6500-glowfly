@@ -20,14 +20,22 @@ public class GlowflyActivity extends Activity implements SurfaceHolder.Callback 
 
     // a6500 scan codes (Sony buttons report keyCode 0)
     static final int SC_SHUTTER_HALF = 516, SC_SHUTTER_HALF_2 = 517, SC_SHUTTER_FULL = 518;
-    static final int SC_CENTER = 232, SC_UP = 103, SC_C1 = 622, SC_MENU = 514;
+    static final int SC_CENTER = 232, SC_UP = 103, SC_DOWN = 108, SC_LEFT = 105, SC_RIGHT = 106;
+    static final int SC_C1 = 622, SC_MENU = 514;
+    static final int SC_WHEEL_CW = 528, SC_WHEEL_CCW = 529;           // control wheel: one down/up pair per click
+    static final int SC_REAR_DIAL_CW = 525, SC_REAR_DIAL_CCW = 526;   // rear dial: same
+
+    // game keys (game.h)
+    static final int KEY_OK = 0, KEY_UP = 1, KEY_DOWN = 2, KEY_LEFT = 3, KEY_RIGHT = 4, KEY_MENU = 5, KEY_NAV_UP = 6;
 
     static { System.loadLibrary("glowfly"); }
     private static native void nativeInit(String saveDir);
-    /** Steps and draws a frame; returns 1 if it already went to the screen, 0 if `frame` must be drawn. */
+    /** Steps and draws a frame. Bit 0: it already went to the screen (else `frame` must be drawn);
+     *  bit 1: QUIT was chosen in the menu. */
     private static native int nativeTick(Bitmap frame, long nanos);
     private static native void nativeSetSurface(android.view.Surface s);
-    private static native void nativeFlap();
+    private static native void nativeKey(int key);
+    private static native void nativeTouch(int x, int y);   // game coordinates (320x240)
 
     private static boolean started;
     private SurfaceHolder holder;
@@ -43,7 +51,11 @@ public class GlowflyActivity extends Activity implements SurfaceHolder.Callback 
         v.setOnTouchListener(new View.OnTouchListener() {
             public boolean onTouch(View view, MotionEvent e) {
                 int a = e.getActionMasked();
-                if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) nativeFlap();
+                if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) {
+                    int i = e.getActionIndex();
+                    int ox = (view.getWidth() - 2 * W) / 2, oy = (view.getHeight() - 2 * H) / 2;
+                    nativeTouch(((int) e.getX(i) - ox) / 2, ((int) e.getY(i) - oy) / 2);
+                }
                 return true;
             }
         });
@@ -106,12 +118,17 @@ public class GlowflyActivity extends Activity implements SurfaceHolder.Callback 
         audio = new SonyAudio();
         audio.start();
         android.graphics.Rect dst = null;
+        boolean quitting = false;
         while (true) {
             long a = System.nanoTime();
-            int shown = nativeTick(frame, a);
+            int r = nativeTick(frame, a);
             work += System.nanoTime() - a;
+            if ((r & 2) != 0 && !quitting) {
+                quitting = true;   // finish() -> onPause closes the audio session -> onStop ends the process
+                runOnUiThread(new Runnable() { public void run() { finish(); } });
+            }
             if (!surfaceReady) { try { Thread.sleep(30); } catch (InterruptedException e) {} continue; }
-            if (shown != 0) { logFrame(); continue; }
+            if ((r & 1) != 0) { logFrame(); continue; }
             Canvas c = holder.lockCanvas();
             if (c == null) continue;
             long d0 = System.nanoTime();
@@ -137,23 +154,36 @@ public class GlowflyActivity extends Activity implements SurfaceHolder.Callback 
         work = draw = 0;
     }
 
-    private boolean isFlapKey(int sc) {
-        return sc == SC_SHUTTER_FULL || sc == SC_CENTER || sc == SC_C1 || sc == SC_UP;
+    /** Game key for a button, or -1. Out of the menu OK and UP flap; the rest only work in the menu. */
+    private static int gameKey(int sc) {
+        switch (sc) {
+            case SC_SHUTTER_FULL: case SC_CENTER: case SC_C1: return KEY_OK;
+            case SC_UP: return KEY_UP;
+            case SC_WHEEL_CCW: return KEY_NAV_UP;
+            case SC_DOWN: case SC_WHEEL_CW: return KEY_DOWN;
+            case SC_LEFT: case SC_REAR_DIAL_CCW: return KEY_LEFT;
+            case SC_RIGHT: case SC_REAR_DIAL_CW: return KEY_RIGHT;
+            default: return -1;
+        }
     }
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent e) {
-        int sc = e.getScanCode();
-        if (isFlapKey(sc)) { if (e.getRepeatCount() == 0) nativeFlap(); return true; }
-        if (sc == SC_SHUTTER_HALF || sc == SC_SHUTTER_HALF_2) return true;   // half press: nothing
+        int sc = e.getScanCode(), k = gameKey(sc);
+        if (k >= 0) {
+            // held wheel edges repeat (handy for the volume bars), but a held flap button flaps once
+            if (e.getRepeatCount() == 0 || k == KEY_DOWN || k == KEY_LEFT || k == KEY_RIGHT) nativeKey(k);
+            return true;
+        }
+        if (sc == SC_MENU || sc == SC_SHUTTER_HALF || sc == SC_SHUTTER_HALF_2) return true;   // half press: nothing
         return super.onKeyDown(keyCode, e);
     }
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent e) {
         int sc = e.getScanCode();
-        if (sc == SC_MENU) { finish(); return true; }
-        if (isFlapKey(sc) || sc == SC_SHUTTER_HALF || sc == SC_SHUTTER_HALF_2) return true;
+        if (sc == SC_MENU) { nativeKey(KEY_MENU); return true; }   // opens / closes the pause menu
+        if (gameKey(sc) >= 0 || sc == SC_SHUTTER_HALF || sc == SC_SHUTTER_HALF_2) return true;
         return super.onKeyUp(keyCode, e);
     }
 }

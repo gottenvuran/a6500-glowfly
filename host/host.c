@@ -54,15 +54,32 @@ int main(int argc, char **argv)
     int peak = 0;
     double render_ns = 0;
 
-    int last_state = -1, state_frame = 0, games = 0;
+    int last_state = -1, state_frame = 0, games = 0, menu_at = -1;
     for (int f = 0; f < frames; f++) {
         game_debug_t d;
         game_debug(&d);
         if (d.state != last_state) { last_state = d.state; state_frame = f; }
+        // menu test, once, 100 frames into the first run: open, lower the crickets 3 steps by key and the
+        // effects to 6 by a tap on the bar, then resume and flap to continue
+        if (d.state == 1 && f - state_frame == 100 && menu_at < 0) { menu_at = f; game_key(KEY_MENU); }
+        if (menu_at >= 0 && f - menu_at < 40) {
+            int t = f - menu_at;
+            if (t == 6) save_ppm(dir, "menu");
+            if (t == 8) game_key(KEY_DOWN);
+            if (t == 10 || t == 12 || t == 14) game_key(KEY_LEFT);
+            if (t == 16) game_touch(166 + 5 * 7 + 3, 88);         // effects bar, 6th segment
+            if (t == 18) save_ppm(dir, "menu2");
+            if (t == 20) { game_key(KEY_DOWN); game_key(KEY_DOWN); }   // -> RESUME (selection is EFFECTS)
+            if (t == 22) game_key(KEY_OK);
+            if (t == 28) save_ppm(dir, "hold");
+            if (t == 30) game_flap();
+            goto step;
+        }
         // autopilot: wait on the title, fly towards the next gap, then give up after a few points
         if (d.state == 0 && f - state_frame == 45) game_flap();
         if (d.state == 1 && d.score < die_after && d.y > d.next_gap_y + 4 && d.vy > -1) game_flap();
         if (d.state == 3 && f - state_frame == 40 && games++ < 1) game_flap();
+    step:
         game_update();
 
         struct timespec a, b;
@@ -90,5 +107,9 @@ int main(int argc, char **argv)
     game_debug(&d);
     printf("frames=%d final_state=%d score=%d audio_peak=%d render=%.2f ms/frame (host)\n",
            frames, d.state, d.score, peak, render_ns / frames / 1e6);
+    char sp[600];
+    snprintf(sp, sizeof sp, "%s/settings.txt", dir);
+    FILE *sf = fopen(sp, "r");
+    if (sf) { char line[64] = ""; if (fgets(line, sizeof line, sf)) printf("settings.txt: %s", line); fclose(sf); }
     return 0;
 }

@@ -20,6 +20,15 @@ static int cricket_frames, cricket_pos;
 static chan_t ch[NCH];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t seed = 2024;
+// Volume 0..10 per group, as 8.8 gains on a square curve (sounds even to the ear); 10 = full level.
+static const int GAIN[11] = { 0, 3, 10, 23, 41, 64, 92, 125, 164, 207, 256 };
+static volatile int sfx_gain = 256, amb_gain = 256;
+
+void snd_set_volume(int sfx, int amb)
+{
+    sfx_gain = GAIN[sfx < 0 ? 0 : sfx > 10 ? 10 : sfx];
+    amb_gain = GAIN[amb < 0 ? 0 : amb > 10 ? 10 : amb];
+}
 
 static float noise(void)
 {
@@ -170,10 +179,11 @@ void snd_mix(int16_t *out, int frames)
     static int32_t acc[4096 * 2];
     if (frames > 4096) frames = 4096;
     memset(acc, 0, frames * 2 * sizeof acc[0]);
-    if (crickets) {
+    const int ag = amb_gain, sg = sfx_gain;
+    if (crickets) {                                  // the loop keeps its place even when muted
         for (int i = 0; i < frames; i++) {
-            acc[2 * i] += crickets[cricket_pos * 2];
-            acc[2 * i + 1] += crickets[cricket_pos * 2 + 1];
+            acc[2 * i] += crickets[cricket_pos * 2] * ag >> 8;
+            acc[2 * i + 1] += crickets[cricket_pos * 2 + 1] * ag >> 8;
             if (++cricket_pos == cricket_frames) cricket_pos = 0;
         }
     }
@@ -183,7 +193,7 @@ void snd_mix(int16_t *out, int frames)
         if (!k->data) continue;
         int n = k->len - k->pos < frames ? k->len - k->pos : frames;
         for (int i = 0; i < n; i++) {
-            int v = k->data[k->pos + i];
+            int v = k->data[k->pos + i] * sg >> 8;
             acc[2 * i] += v;
             acc[2 * i + 1] += v;
         }

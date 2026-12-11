@@ -32,9 +32,15 @@ Java_dev_glowfly_GlowflyActivity_nativeInit(JNIEnv *env, jclass cls, jstring jdi
 }
 
 JNIEXPORT void JNICALL
-Java_dev_glowfly_GlowflyActivity_nativeFlap(JNIEnv *env, jclass cls)
+Java_dev_glowfly_GlowflyActivity_nativeKey(JNIEnv *env, jclass cls, jint key)
 {
-    game_flap();
+    game_key(key);
+}
+
+JNIEXPORT void JNICALL
+Java_dev_glowfly_GlowflyActivity_nativeTouch(JNIEnv *env, jclass cls, jint x, jint y)
+{
+    game_touch(x, y);
 }
 
 static inline uint32_t to565(uint32_t p)
@@ -116,7 +122,7 @@ static int copy_bitmap(JNIEnv *env, jobject bitmap, int sx, int sy)
 // take a new frame (most of the 33 ms). Reading input, stepping and drawing only after that means a press
 // shows up in the very next frame instead of waiting out a whole extra display wait.
 // Logic is locked to the display (~30 Hz): one step per frame; after a stall over ~1.6 frames, two.
-// Returns 1 if the frame went to the screen, 0 if Java must draw `bitmap`.
+// Returns bit 0: the frame went to the screen (else Java must draw `bitmap`); bit 1: quit was chosen.
 JNIEXPORT jint JNICALL
 Java_dev_glowfly_GlowflyActivity_nativeTick(JNIEnv *env, jclass cls, jobject bitmap, jlong unused)
 {
@@ -155,7 +161,7 @@ Java_dev_glowfly_GlowflyActivity_nativeTick(JNIEnv *env, jclass cls, jobject bit
                             wait_ns / 300 / 1e6);
         wait_ns = copy_ns = work_ns = 0;
     }
-    return shown;
+    return shown | (game_quit_requested() ? 2 : 0);
 }
 
 // Called from the SonyAudio thread: fills `out` (16-bit LE stereo, 48 kHz). Returns frames.
